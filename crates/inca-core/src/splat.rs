@@ -65,6 +65,39 @@ impl std::fmt::Debug for SplatData {
     }
 }
 
+/// Splat indices ordered back to front for drawing: `row` is the node-to-view matrix's z row,
+/// so `row . (p, 1)` is the view-space depth (the camera looks down -z). Depths are quantized
+/// to 16 bits over the node's own depth range and counting-sorted in one pass (as most web
+/// 3DGS viewers do); splats in the same bucket keep their file order.
+pub fn sort_back_to_front(pos: &[[f32; 3]], row: [f32; 4]) -> Vec<u32> {
+    use rayon::prelude::*;
+    let z: Vec<f32> = pos.par_iter().map(|p| row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3]).collect();
+    let (lo, hi) = z
+        .par_iter()
+        .filter(|v| v.is_finite())
+        .fold(|| (f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)))
+        .reduce(|| (f32::INFINITY, f32::NEG_INFINITY), |(a, b), (c, d)| (a.min(c), b.max(d)));
+    let scale = if hi > lo { 65535.0 / (hi - lo) } else { 0.0 };
+    // farthest (most negative z) first; NaN depths land in bucket 0
+    let keys: Vec<u16> = z.par_iter().map(|&v| ((v - lo) * scale).clamp(0.0, 65535.0) as u16).collect();
+    let mut start = vec![0u32; 65536];
+    for &k in &keys {
+        start[k as usize] += 1;
+    }
+    let mut sum = 0;
+    for c in start.iter_mut() {
+        let k = *c;
+        *c = sum;
+        sum += k;
+    }
+    let mut out = vec![0u32; keys.len()];
+    for (i, &k) in keys.iter().enumerate() {
+        out[start[k as usize] as usize] = i as u32;
+        start[k as usize] += 1;
+    }
+    out
+}
+
 fn coeffs_for_degree(d: u8) -> usize {
     ((d as usize + 1) * (d as usize + 1)).saturating_sub(1)
 }
@@ -409,6 +442,47 @@ pub fn parse_ply(bytes: &[u8]) -> Result<SplatData, String> {
     }
     d.bbox = bb;
     Ok(d)
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::sort_back_to_front;
+
+    #[test]
+    fn splats_sort_farthest_first_and_ties_keep_file_order() {
+        // camera at the origin looking down -z: view depth is z itself
+        let row = [0.0, 0.0, 1.0, 0.0];
+        let pos = [[0.0, 0.0, -1.0], [5.0, 0.0, -10.0], [0.0, 0.0, -3.0], [0.0, 9.0, -10.0], [0.0, 0.0, 2.0]];
+        assert_eq!(sort_back_to_front(&pos, row), vec![1, 3, 2, 0, 4]);
+        // turned around (z row negated) the order reverses, ties still in file order
+        assert_eq!(sort_back_to_front(&pos, [0.0, 0.0, -1.0, 0.0]), vec![4, 0, 2, 1, 3]);
+        // the translation part shifts every depth equally
+        assert_eq!(sort_back_to_front(&pos, [0.0, 0.0, 1.0, -100.0]), vec![1, 3, 2, 0, 4]);
+    }
+
+    #[test]
+    fn splat_sort_handles_degenerate_input() {
+        assert!(sort_back_to_front(&[], [0.0, 0.0, 1.0, 0.0]).is_empty());
+        assert_eq!(sort_back_to_front(&[[1.0, 2.0, 3.0]], [0.0, 0.0, 1.0, 0.0]), vec![0]);
+        // all at one depth: file order
+        assert_eq!(sort_back_to_front(&[[0.0; 3]; 4], [0.0, 0.0, 1.0, 0.0]), vec![0, 1, 2, 3]);
+        // a non-finite depth must not poison the range of the others
+        let pos = [[0.0, 0.0, -1.0], [0.0, 0.0, f32::INFINITY], [0.0, 0.0, -2.0]];
+        let o = sort_back_to_front(&pos, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(o.len(), 3);
+        let a = o.iter().position(|&i| i == 2).unwrap();
+        let b = o.iter().position(|&i| i == 0).unwrap();
+        assert!(a < b, "{o:?}");
+    }
+
+    #[test]
+    fn close_splats_far_from_the_origin_still_sort() {
+        // a scene 1000 units out with splats 1 mm apart in depth: 16-bit buckets over the
+        // node's own depth range, not over a fixed world range
+        let pos: Vec<[f32; 3]> = (0..100).map(|i| [0.0, 0.0, -1000.0 - i as f32 * 0.001]).collect();
+        let o = sort_back_to_front(&pos, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(o, (0..100).rev().collect::<Vec<u32>>());
+    }
 }
 
 #[cfg(test)]

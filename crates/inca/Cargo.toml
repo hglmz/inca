@@ -21,3 +21,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 half = "2"
 resvg = "0.48"
 rhai = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+# validates the splat shader against the Rust uniform layouts (same naga as wgpu uses)
+naga = { version = "30", features = ["wgsl-in"] }

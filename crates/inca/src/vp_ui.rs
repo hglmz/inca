@@ -276,8 +276,11 @@ pub fn viewports(app: &mut IncaApp, ui: &mut egui::Ui, frame: &mut eframe::Frame
     }
     // drop GPU buffers of deleted meshes
     if let Some(g) = app.gpu.as_mut() {
-        let keep: HashSet<String> = app.s.nodes.values().filter(|n| n.mesh().is_some()).map(|n| n.id.clone()).collect();
+        let keep: HashSet<String> = app.s.nodes.values().filter(|n| n.mesh().is_some() || matches!(n.shape, inca_core::scene::Shape::Splat(_))).map(|n| n.id.clone()).collect();
         g.retain_meshes(&keep);
+        for w in g.take_warnings() {
+            app.warn(w);
+        }
     }
     // drop cached mesh statistics of deleted meshes
     let alive: HashSet<&str> = app.s.nodes.keys().map(|k| k.as_str()).collect();

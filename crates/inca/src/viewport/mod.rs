@@ -1461,6 +1461,9 @@ pub fn build_draws(
     let mut blend_draws: Vec<(f32, DrawCmd)> = vec![];
     // transmissive meshes, also sorted back-to-front (three.js sorts its transmission list)
     let mut trans_draws: Vec<(f32, DrawCmd)> = vec![];
+    // splat nodes: each is sorted internally on the GPU side; between nodes, back-to-front
+    // by bounding-box centre
+    let mut splat_draws: Vec<(f64, DrawCmd)> = vec![];
     if vp.grid {
         // drawn first without depth so any geometry (e.g. a ground plane) covers it
         draws.push(DrawCmd { pass: Pass::LinesUnder, geo: Geo::TransientLines(grid_lines(cv, vp.grid_cfg)), u: DrawUniform::new(Mat4::IDENTITY) });
@@ -1479,7 +1482,7 @@ pub fn build_draws(
             }
         }
         let n = s.node(&id).unwrap();
-        if !vp.shows(n) || (vp.beauty && !matches!(n.shape, Shape::Mesh(_))) {
+        if !vp.shows(n) || (vp.beauty && !matches!(n.shape, Shape::Mesh(_) | Shape::Splat(_))) {
             continue;
         }
         // Display layer per-object overrides: shading/texturing, bounding-box LOD and colour.
@@ -1654,6 +1657,27 @@ pub fn build_draws(
                     }
                 }
             }
+            Shape::Splat(sp) => {
+                // like a mesh surface: not in bounding-box LOD, wireframe, templates or a layer
+                // switched to unshaded
+                let solid = !bbox_mode && vp.shade != ShadeMode::Wire && !template && shaded;
+                let b = sp.bbox();
+                if let (true, Some(data)) = (solid, &sp.data.0) {
+                    if let Some((degree, stride)) = g.upload_splat(&id, &n.name, data) {
+                        let attr = |k: &str, d: f64| sp.attrs.get(k).and_then(|v| v.as_f64()).unwrap_or(d) as f32;
+                        let mut u = DrawUniform::new(wm);
+                        u.params = [attr("splatScale", 1.0).max(0.0), attr("opacityScale", 1.0).max(0.0), attr("shDegree", 3.0).clamp(0.0, degree as f32).floor(), stride as f32];
+                        let centre = s.world_matrix(&id).transform_point3((b.min + b.max) * 0.5);
+                        splat_draws.push(((centre - cv.eye).dot(cv.fwd), DrawCmd { pass: Pass::Splat, geo: Geo::Splat(id.clone()), u }));
+                    }
+                }
+                // the splats have no wire of their own: the bounding box stands in for them when
+                // they aren't drawn (or the file couldn't be read) and shows the selection
+                if !vp.beauty && (!solid || sp.data.0.is_none() || selected || is_affected) {
+                    let c = if template || selected || is_affected { sel_col } else { layer_col.unwrap_or(C_WIRE) };
+                    draws.push(DrawCmd { pass: Pass::Lines, geo: Geo::TransientLines(bbox_lines(b.min, b.max, c)), u: DrawUniform::new(wm) });
+                }
+            }
             Shape::Light(_) => {
                 // JS light icons use `WIRE_MATS.icon` (near-black), not yellow; selection,
                 // affected, lead and template colours replace it through `wireMat`
@@ -1702,6 +1726,8 @@ pub fn build_draws(
     // overlay so an alpha-blended mesh does not dim the orange face highlight
     trans_draws.sort_by(|a, b| b.0.total_cmp(&a.0));
     draws.extend(trans_draws.into_iter().map(|(_, d)| d));
+    splat_draws.sort_by(|a, b| b.0.total_cmp(&a.0));
+    draws.extend(splat_draws.into_iter().map(|(_, d)| d));
     blend_draws.sort_by(|a, b| b.0.total_cmp(&a.0));
     let insert_at = draws.iter().position(|d| d.pass == Pass::MeshBlend).unwrap_or(draws.len());
     for (i, (_, d)) in blend_draws.into_iter().enumerate() {

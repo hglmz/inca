@@ -20,6 +20,8 @@ const SHADOW_SIZE: u32 = 512;
 pub const SHADOW_LAYERS: u32 = 48;
 /// uniform buffer slot for one shadow matrix (256 is the dynamic-offset alignment)
 const SHADOW_SLOT: u64 = 256;
+/// `Gpu::splat_orders` view index used by `render_offscreen`.
+const OFFSCREEN_VIEW: usize = usize::MAX;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
@@ -100,6 +102,76 @@ struct DepthPipes {
     line: wgpu::RenderPipeline,
     point: wgpu::RenderPipeline,
 }
+
+/// One splat in the storage buffer read by `vs_splat` (see `Splat` in splat.wgsl).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, PartialEq)]
+struct GpuSplatRec {
+    /// centre, opacity
+    pos_op: [f32; 4],
+    /// covariance xx, xy, xz, yy
+    cov_a: [f32; 4],
+    /// covariance yz, zz
+    cov_b: [f32; 4],
+    /// degree-0 colour
+    col: [f32; 4],
+}
+
+/// A splat node's data on the GPU, shared by every viewport.
+struct GpuSplat {
+    /// the uploaded data; holding it keeps the pointer (the cache key) unique
+    src: std::sync::Arc<inca_core::splat::SplatData>,
+    /// changes whenever the buffers are replaced, so per-view orders are rebuilt
+    gen: u64,
+    count: u32,
+    /// SH degree uploaded (may be lower than the file's to fit the storage limit)
+    degree: u8,
+    /// higher SH coefficients per splat in `sh`
+    stride: u32,
+    data: wgpu::Buffer,
+    sh: wgpu::Buffer,
+}
+
+/// The back-to-front order of one splat node in one view.
+struct SplatOrder {
+    gen: u64,
+    /// hash of what the order depends on (the node-to-view depth row)
+    sort_key: u64,
+    buf: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+}
+
+/// Packs splats for the GPU: precomputes each covariance `R S S^T R^T` from the rotation
+/// (w-first quaternion) and the standard deviations.
+fn pack_splats(d: &inca_core::splat::SplatData, n: usize) -> Vec<GpuSplatRec> {
+    (0..n)
+        .map(|i| {
+            let [w, x, y, z] = d.rot[i];
+            let r = glam::Mat3::from_quat(glam::Quat::from_xyzw(x, y, z, w));
+            let m = r * glam::Mat3::from_diagonal(glam::Vec3::from(d.scale[i]));
+            let s = m * m.transpose();
+            let p = d.pos[i];
+            let c = d.base_color(i);
+            GpuSplatRec {
+                pos_op: [p[0], p[1], p[2], d.opacity[i]],
+                cov_a: [s.x_axis.x, s.y_axis.x, s.z_axis.x, s.y_axis.y],
+                cov_b: [s.z_axis.y, s.z_axis.z, 0.0, 0.0],
+                col: [c[0], c[1], c[2], 0.0],
+            }
+        })
+        .collect()
+}
+
+/// Largest SH degree whose coefficients for `n` splats fit in `limit` bytes.
+fn fitting_sh_degree(degree: u8, n: usize, limit: u64) -> u8 {
+    (0..=degree).rev().find(|&d| (n as u64) * sh_stride(d) as u64 * 12 <= limit).unwrap_or(0)
+}
+
+fn sh_stride(degree: u8) -> u32 {
+    let d = degree as u32 + 1;
+    d * d - 1
+}
+
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -236,6 +308,8 @@ pub enum Pass {
     Mesh,
     /// transmissive triangles (three.js transmission pass: samples the opaque scene)
     MeshTransmission,
+    /// Gaussian splats, back-to-front with premultiplied alpha; depth-tested, no depth writes
+    Splat,
     /// transparent triangles (x-ray, selected-face overlay)
     MeshBlend,
     /// depth-tested lines
@@ -261,6 +335,8 @@ pub enum Geo {
     CompTris(String),
     TransientTris(Vec<MeshVertex>),
     TransientLines(Vec<LineVertex>),
+    /// the splats uploaded for a node (`Gpu::upload_splat`)
+    Splat(String),
 }
 
 /// Result of asking the GPU for a sky-dome `textureFile`.
@@ -432,6 +508,19 @@ pub struct Gpu {
     /// (perspective views), see `FrameUniform::reversed_depth`
     depth_pipes: [DepthPipes; 2],
     line_top_pipe: wgpu::RenderPipeline,
+    /// group 2 of the splat pipelines: splats, SH coefficients, per-view order
+    splat_bgl: wgpu::BindGroupLayout,
+    /// splat pipelines for forward `[0]` and reversed `[1]` depth; None when the adapter
+    /// can't read storage buffers in vertex shaders (the GL backend)
+    splat_pipes: Option<[wgpu::RenderPipeline; 2]>,
+    splats: HashMap<String, GpuSplat>,
+    /// (view, node) -> back-to-front order; view is the viewport index, `OFFSCREEN_VIEW`
+    /// for the hardware renderer
+    splat_orders: HashMap<(usize, String), SplatOrder>,
+    splat_gen: u64,
+    /// messages for the user (Script Editor / status line), drained by `take_warnings`
+    warnings: Vec<String>,
+    warned: std::collections::HashSet<String>,
     draw_buf: wgpu::Buffer,
     draw_cap: u64,
     draw_bg: wgpu::BindGroup,
@@ -717,6 +806,36 @@ impl Gpu {
             }
         });
         let line_top_pipe = mk("line top", "vs_line", "fs_line", &line_vb, wgpu::PrimitiveTopology::LineList, depth(false, wgpu::CompareFunction::Always, no_bias), alpha);
+        // group 2 for splats; group 3 keeps the shadow layout so switching between splat and
+        // mesh pipelines leaves the shadow bind group compatible
+        let storage = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let splat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("splats"), entries: &[storage(0), storage(1), storage(2)] });
+        let splat_ok = rs.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) && device.limits().max_storage_buffers_per_shader_stage >= 3;
+        let splat_pipes = splat_ok.then(|| {
+            let splat_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("inca splats"), source: wgpu::ShaderSource::Wgsl(include_str!("splat.wgsl").into()) });
+            let splat_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("splats"), bind_group_layouts: &[Some(&frame_bgl), Some(&draw_bgl), Some(&splat_bgl), Some(&shadow_bgl)], immediate_size: 0 });
+            let premul = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+            let blend = Some(wgpu::BlendState { color: premul, alpha: premul });
+            [false, true].map(|reversed| {
+                let test = if reversed { wgpu::CompareFunction::GreaterEqual } else { wgpu::CompareFunction::LessEqual };
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("splats"),
+                    layout: Some(&splat_layout),
+                    vertex: wgpu::VertexState { module: &splat_shader, entry_point: Some("vs_splat"), compilation_options: Default::default(), buffers: &[] },
+                    primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+                    depth_stencil: depth(false, test, no_bias),
+                    multisample: ms,
+                    fragment: Some(wgpu::FragmentState { module: &splat_shader, entry_point: Some("fs_splat"), compilation_options: Default::default(), targets: &target(blend) }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+        });
         let draw_cap = 256;
         let (draw_buf, draw_bg) = Self::make_draw_buf(&device, &draw_bgl, draw_cap);
         Gpu {
@@ -749,6 +868,13 @@ impl Gpu {
             bg_pipe,
             depth_pipes,
             line_top_pipe,
+            splat_bgl,
+            splat_pipes,
+            splats: HashMap::new(),
+            splat_orders: HashMap::new(),
+            splat_gen: 0,
+            warnings: vec![],
+            warned: Default::default(),
             draw_buf,
             draw_cap,
             draw_bg,
@@ -1008,6 +1134,117 @@ impl Gpu {
 
     pub fn retain_meshes(&mut self, keep: &std::collections::HashSet<String>) {
         self.meshes.retain(|k, _| keep.contains(k));
+        self.splats.retain(|k, _| keep.contains(k));
+        self.splat_orders.retain(|(_, k), _| keep.contains(k));
+    }
+
+    /// Warnings collected while drawing (each reported once per session).
+    pub fn take_warnings(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    fn warn_once(&mut self, key: String, msg: String) {
+        if self.warned.insert(key) {
+            self.warnings.push(msg);
+        }
+    }
+
+    /// Upload the splats of node `name` (skipped while `data` is the one already uploaded);
+    /// `label` names the node in warnings. Returns the uploaded SH degree and the coefficients
+    /// per splat, or None when this adapter can't draw splats.
+    pub fn upload_splat(&mut self, name: &str, label: &str, data: &std::sync::Arc<inca_core::splat::SplatData>) -> Option<(u8, u32)> {
+        if self.splat_pipes.is_none() {
+            self.warn_once("splat:backend".into(), "Gaussian splats are not drawn: this graphics backend can't read storage buffers in vertex shaders (try the Vulkan, Metal or DirectX 12 backend)".into());
+            return None;
+        }
+        if let Some(g) = self.splats.get(name) {
+            if std::sync::Arc::ptr_eq(&g.src, data) {
+                return Some((g.degree, g.stride));
+            }
+        }
+        let limits = self.device.limits();
+        let limit = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let rec = std::mem::size_of::<GpuSplatRec>() as u64;
+        let mut n = data.len();
+        if n as u64 * rec > limit {
+            n = (limit / rec) as usize;
+            self.warn_once(format!("splat:count:{name}:{:p}", std::sync::Arc::as_ptr(data)), format!("{label}: only the first {n} of {} splats fit in a GPU buffer", data.len()));
+        }
+        let degree = fitting_sh_degree(data.sh_degree, n, limit);
+        if degree < data.sh_degree {
+            self.warn_once(format!("splat:sh:{name}:{:p}", std::sync::Arc::as_ptr(data)), format!("{label}: drawing SH degree {degree} instead of {}, the coefficients don't fit in a GPU buffer", data.sh_degree));
+        }
+        let stride = sh_stride(degree);
+        let file_stride = data.coeffs_per_channel();
+        let mut sh = Vec::with_capacity(n * stride as usize * 3);
+        if stride > 0 {
+            for i in 0..n {
+                let o = i * file_stride * 3;
+                sh.extend_from_slice(&data.sh_rest[o..o + stride as usize * 3]);
+            }
+        }
+        // a zero-sized storage binding is invalid
+        if sh.is_empty() {
+            sh.extend_from_slice(&[0.0; 4]);
+        }
+        let mut recs = pack_splats(data, n);
+        if recs.is_empty() {
+            recs.push(GpuSplatRec::zeroed());
+        }
+        use wgpu::util::DeviceExt;
+        let buf = |label: &str, bytes: &[u8]| self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage: wgpu::BufferUsages::STORAGE });
+        let g = GpuSplat { src: data.clone(), gen: self.splat_gen + 1, count: n as u32, degree, stride, data: buf("splats", bytemuck::cast_slice(&recs)), sh: buf("splat sh", bytemuck::cast_slice(&sh)) };
+        self.splat_gen += 1;
+        // the orders' bind groups hold the old buffers: drop them in every view, including
+        // views that won't render this node again soon
+        self.splat_orders.retain(|(_, k), _| k != name);
+        self.splats.insert(name.to_string(), g);
+        Some((degree, stride))
+    }
+
+    /// Sort the splats of every splat draw back-to-front for `view` (only when the node's
+    /// depth axis in view space or its data changed since the last sort).
+    fn sort_splats(&mut self, view: usize, frame: &FrameUniform, draws: &[DrawCmd]) {
+        use std::hash::{Hash, Hasher};
+        let v = glam::Mat4::from_cols_array_2d(&frame.view);
+        for d in draws {
+            let Geo::Splat(name) = &d.geo else { continue };
+            let Some(g) = self.splats.get(name) else { continue };
+            let mv = v * glam::Mat4::from_cols_array_2d(&d.u.model);
+            let r = mv.row(2);
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for x in r.to_array() {
+                x.to_bits().hash(&mut h);
+            }
+            let sort_key = h.finish();
+            let key = (view, name.clone());
+            if self.splat_orders.get(&key).is_some_and(|o| o.gen == g.gen && o.sort_key == sort_key) {
+                continue;
+            }
+            let n = g.count as usize;
+            let mut order = inca_core::splat::sort_back_to_front(&g.src.pos[..n], r.to_array());
+            if order.is_empty() {
+                order.push(0);
+            }
+            // same data: refill the existing order buffer, its bind group stays valid
+            if let Some(o) = self.splat_orders.get_mut(&key).filter(|o| o.gen == g.gen) {
+                self.queue.write_buffer(&o.buf, 0, bytemuck::cast_slice(&order));
+                o.sort_key = sort_key;
+                continue;
+            }
+            use wgpu::util::DeviceExt;
+            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("splat order"), contents: bytemuck::cast_slice(&order), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("splats"),
+                layout: &self.splat_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: g.data.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: g.sh.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: buf.as_entire_binding() },
+                ],
+            });
+            self.splat_orders.insert(key, SplatOrder { gen: g.gen, sort_key, buf, bg });
+        }
     }
 
     /// Make sure viewport `idx` has a render target of `size` pixels; returns its egui texture.
@@ -1063,15 +1300,16 @@ impl Gpu {
         let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
         self.reserve_draws(draws.len() as u64);
         let t = self.make_target(size);
+        self.sort_splats(OFFSCREEN_VIEW, frame, draws);
         if shadow_size > SHADOW_SIZE {
             let layers = required_shadow_layers(frame);
             let fresh = !self.hw_shadow.as_ref().is_some_and(|s| s.size == shadow_size && s.layers >= layers);
             if fresh {
                 self.hw_shadow = Some(make_shadow(&self.device, &self.shadow_bgl, &self.shadow_samp, shadow_size, layers));
             }
-            self.draw_pass(&t, frame, draws, self.hw_shadow.as_ref().unwrap());
+            self.draw_pass(&t, OFFSCREEN_VIEW, frame, draws, self.hw_shadow.as_ref().unwrap());
         } else {
-            self.draw_pass(&t, frame, draws, &self.shadow);
+            self.draw_pass(&t, OFFSCREEN_VIEW, frame, draws, &self.shadow);
         }
         let row = (size[0] * 4).div_ceil(256) * 256;
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: (row * size[1]) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
@@ -1117,8 +1355,9 @@ impl Gpu {
     /// Render one viewport.
     pub fn render(&mut self, idx: usize, frame: &FrameUniform, draws: &[DrawCmd]) {
         self.reserve_draws(draws.len() as u64);
+        self.sort_splats(idx, frame, draws);
         let Some(t) = self.targets.get(&idx) else { return };
-        self.draw_pass(t, frame, draws, &self.shadow);
+        self.draw_pass(t, idx, frame, draws, &self.shadow);
     }
 
     /// Point-light cube faces: (direction, up). The up vectors match the cube lookup in the
@@ -1173,14 +1412,20 @@ impl Gpu {
         faces
     }
 
-    fn draw_pass(&self, t: &Target, frame: &FrameUniform, draws: &[DrawCmd], shadow: &ShadowTarget) {
+    fn draw_pass(&self, t: &Target, vid: usize, frame: &FrameUniform, draws: &[DrawCmd], shadow: &ShadowTarget) {
         let n = draws.len() as u64;
         self.queue.write_buffer(&t.frame_buf, 0, bytemuck::bytes_of(frame));
         let mut slots = vec![0u8; (n.max(1) * DRAW_SLOT) as usize];
         let vp = glam::Mat4::from_cols_array_2d(&frame.view_proj);
+        // the projection alone, for the splat Jacobian
+        let proj = (vp * glam::Mat4::from_cols_array_2d(&frame.view).inverse()).to_cols_array_2d();
         for (i, d) in draws.iter().enumerate() {
             let mut u = d.u;
             u.mvp = (vp * glam::Mat4::from_cols_array_2d(&u.model)).to_cols_array_2d();
+            if matches!(d.geo, Geo::Splat(_)) {
+                u.normal = proj;
+                u.params2 = [t.size[0] as f32, t.size[1] as f32, 0.0, 0.0];
+            }
             let b = bytemuck::bytes_of(&u);
             slots[i * DRAW_SLOT as usize..i * DRAW_SLOT as usize + b.len()].copy_from_slice(b);
         }
@@ -1274,9 +1519,9 @@ impl Gpu {
                 // three.js transmission target, which only contains opaque geometry
                 &[Pass::LinesUnder, Pass::Mesh]
             } else {
-                &[Pass::LinesUnder, Pass::Mesh, Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]
+                &[Pass::LinesUnder, Pass::Mesh, Pass::MeshTransmission, Pass::Splat, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]
             };
-            self.draw_cmds(&mut rp, frame, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, first);
+            self.draw_cmds(&mut rp, vid, frame, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, first);
         }
         if has_trans {
             // three.js renders the opaque scene into a separate transmission target first;
@@ -1308,15 +1553,19 @@ impl Gpu {
             rp.set_bind_group(1, &self.draw_bg, &[0]);
             rp.set_bind_group(2, &self.tex_bg, &[]);
             rp.set_bind_group(3, &shadow.bg, &[]);
-            self.draw_cmds(&mut rp, frame, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, &[Pass::MeshTransmission, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]);
+            self.draw_cmds(&mut rp, vid, frame, draws, tri_buf.as_ref(), line_buf.as_ref(), &ranges, &[Pass::MeshTransmission, Pass::Splat, Pass::Lines, Pass::Points, Pass::MeshBlend, Pass::LinesTop]);
         }
         self.queue.submit([enc.finish()]);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_cmds(&self, rp: &mut wgpu::RenderPass<'_>, frame: &FrameUniform, draws: &[DrawCmd], tri_buf: Option<&wgpu::Buffer>, line_buf: Option<&wgpu::Buffer>, ranges: &[(u32, u32)], passes: &[Pass]) {
+    fn draw_cmds(&self, rp: &mut wgpu::RenderPass<'_>, view: usize, frame: &FrameUniform, draws: &[DrawCmd], tri_buf: Option<&wgpu::Buffer>, line_buf: Option<&wgpu::Buffer>, ranges: &[(u32, u32)], passes: &[Pass]) {
         let dp = &self.depth_pipes[frame.reversed_depth() as usize];
         for &pass in passes {
+            if pass == Pass::Splat {
+                self.draw_splats(rp, view, frame, draws);
+                continue;
+            }
             rp.set_pipeline(match pass {
                 Pass::LinesUnder => &self.line_top_pipe,
                 Pass::Mesh => &dp.mesh,
@@ -1325,6 +1574,7 @@ impl Gpu {
                 Pass::Lines => &dp.line,
                 Pass::Points => &dp.point,
                 Pass::LinesTop => &self.line_top_pipe,
+                Pass::Splat => unreachable!(),
             });
             for (i, d) in draws.iter().enumerate() {
                 if d.pass != pass {
@@ -1363,6 +1613,7 @@ impl Gpu {
                         Some(b) => (b, ranges[i].0, ranges[i].1),
                         None => continue,
                     },
+                    Geo::Splat(_) => continue,
                 };
                 if count == 0 {
                     continue;
@@ -1378,11 +1629,75 @@ impl Gpu {
             }
         }
     }
+
+    /// The splat pass: one instanced quad per splat, in the view's back-to-front order.
+    fn draw_splats(&self, rp: &mut wgpu::RenderPass<'_>, view: usize, frame: &FrameUniform, draws: &[DrawCmd]) {
+        let Some(pipes) = &self.splat_pipes else { return };
+        let mut bound = false;
+        for (i, d) in draws.iter().enumerate() {
+            let Geo::Splat(name) = &d.geo else { continue };
+            if d.pass != Pass::Splat {
+                continue;
+            }
+            let (Some(g), Some(o)) = (self.splats.get(name), self.splat_orders.get(&(view, name.clone()))) else { continue };
+            if o.gen != g.gen || g.count == 0 {
+                continue;
+            }
+            if !bound {
+                rp.set_pipeline(&pipes[frame.reversed_depth() as usize]);
+                bound = true;
+            }
+            rp.set_bind_group(1, &self.draw_bg, &[(i as u64 * DRAW_SLOT) as u32]);
+            rp.set_bind_group(2, &o.bg, &[]);
+            rp.draw(0..6, 0..g.count);
+        }
+        if bound {
+            // the mesh pipelines read the material textures from group 2
+            rp.set_bind_group(2, &self.tex_bg, &[]);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splat_covariance_is_rotated_scale_squared() {
+        // 90 degrees about z (w-first quaternion) turns the local x axis into world y
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let d = inca_core::splat::SplatData { pos: vec![[1.0, 2.0, 3.0]], rot: vec![[h, 0.0, 0.0, h]], scale: vec![[2.0, 1.0, 0.5]], opacity: vec![0.25], dc: vec![[0.0; 3]], ..Default::default() };
+        let r = pack_splats(&d, 1)[0];
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert_eq!(r.pos_op, [1.0, 2.0, 3.0, 0.25]);
+        // xx, xy, xz, yy, then yz, zz
+        assert!(near(r.cov_a[0], 1.0) && near(r.cov_a[1], 0.0) && near(r.cov_a[2], 0.0) && near(r.cov_a[3], 4.0), "{:?}", r.cov_a);
+        assert!(near(r.cov_b[0], 0.0) && near(r.cov_b[1], 0.25), "{:?}", r.cov_b);
+        assert!(near(r.col[0], 0.5), "a zero DC coefficient is mid grey");
+    }
+
+    #[test]
+    fn splat_sh_degree_drops_until_it_fits_the_buffer_limit() {
+        assert_eq!([0, 1, 2, 3].map(sh_stride), [0, 3, 8, 15]);
+        // degree 3 needs 15 coefficients * 3 channels * 4 bytes = 180 bytes per splat
+        assert_eq!(fitting_sh_degree(3, 1000, 180_000), 3);
+        assert_eq!(fitting_sh_degree(3, 1000, 179_999), 2);
+        assert_eq!(fitting_sh_degree(3, 1000, 35_999), 0);
+        assert_eq!(fitting_sh_degree(1, 1000, u64::MAX), 1, "never above the file's degree");
+    }
+
+    #[test]
+    fn splat_shader_matches_the_viewport_uniforms() {
+        let m = naga::front::wgsl::parse_str(include_str!("splat.wgsl")).expect("splat.wgsl parses");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&m).expect("splat.wgsl validates");
+        let size = |name: &str| {
+            let (h, _) = m.types.iter().find(|(_, t)| t.name.as_deref() == Some(name)).unwrap();
+            m.types[h].inner.size(m.to_ctx())
+        };
+        assert_eq!(size("Frame") as usize, std::mem::size_of::<FrameUniform>());
+        assert_eq!(size("Draw") as usize, std::mem::size_of::<DrawUniform>());
+        assert_eq!(size("Splat") as usize, std::mem::size_of::<GpuSplatRec>());
+    }
 
     #[test]
     fn transmission_packs_amount_and_thickness_into_the_draw_uniform() {
