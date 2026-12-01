@@ -112,6 +112,7 @@ pub const CORE_COMMANDS: &[&str] = &[
     "distanceDimension", "instance", "connectionInfo", "python", "echo", "particle", "connectDynamic", "deleteRigidBody", "ikHandle", "insertJoint", "mirrorJoint", "cluster", "softMod", "lattice", "blendShape", "poleVectorConstraint", "setDrivenKeyframe", "pathAnimation", "removeConstraints", "deleteDeformers",
     "hikCreateSkeleton", "hikCreateCharacter", "hikCreateControlRig", "hikDeleteControlRig", "hikDeleteCharacter", "hikSetSource", "hikSetSlot", "hikBake", "hikListCharacters",
 "ConvertSelectionToVertices", "ConvertSelectionToEdges", "ConvertSelectionToFaces",
+    "gaussianSplat",
 ];
 
 pub fn exists(name: &str) -> bool {
@@ -914,8 +915,17 @@ pub fn run(s: &mut Scene, h: &mut dyn Host, name: &str, raw: &[Val]) -> Result<V
                     let id = s.create_locator(nm.as_deref().unwrap_or("locator1"));
                     Ok(Val::Str(s.name_of(&id)))
                 }
+                "gaussianSplat" => Err("createNode gaussianSplat: use gaussianSplat -file <ply> (a splat node needs its file)".into()),
                 t => Err(format!("Unknown node type: {t}")),
             }
+        }
+        "gaussianSplat" => {
+            // gaussianSplat -file "scene.ply" [-n name]: a splat node reading a 3DGS PLY
+            let file = a.s(&["f", "file"]).or_else(|| a.strings().first().cloned()).ok_or("gaussianSplat: -file <path to a 3DGS .ply>")?;
+            let nm = a.s(&["n", "name"]);
+            let id = s.create_splat(&file, nm.as_deref())?;
+            s.select(std::slice::from_ref(&id), SelMode::Replace);
+            Ok(Val::Str(s.name_of(&id)))
         }
         "hyperShade" | "assignMaterial" => {
             let m = a.s(&["assign"]).or_else(|| a.strings().first().cloned()).ok_or("hyperShade: -assign material")?;

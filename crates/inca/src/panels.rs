@@ -698,6 +698,8 @@ fn kind_icon(n: &inca_core::scene::Node) -> &'static str {
         (Shape::Camera(_), _) => "olCamera",
         (Shape::Curve(_), _) => "olCurve",
         (Shape::Locator, _) => "olLocator",
+        // no splat icon yet
+        (Shape::Splat(_), _) => "olLocator",
     }
 }
 

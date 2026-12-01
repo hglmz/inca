@@ -190,6 +190,7 @@ pub fn select_similar(app: &mut IncaApp) {
             Shape::Camera(_) => "camera".into(),
             Shape::Locator => "locator".into(),
             Shape::Group => "group".into(),
+            Shape::Splat(_) => "gaussianSplat".into(),
         };
         (n.kind.clone(), sub)
     };

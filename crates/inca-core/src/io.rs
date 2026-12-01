@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::path::Path;
 
-pub const IMPORT_EXTS: &[&str] = &["inca", "ma", "mb", "fbx", "obj", "stl", "3mf", "gltf", "glb", "inca-layer"];
+pub const IMPORT_EXTS: &[&str] = &["inca", "ma", "mb", "fbx", "obj", "stl", "3mf", "gltf", "glb", "ply", "inca-layer"];
 pub const EXPORT_EXTS: &[&str] = &["inca", "ma", "fbx", "obj", "stl", "3mf", "glb"];
 
 fn ext(p: &Path) -> String {
@@ -64,6 +64,11 @@ pub fn import(s: &mut Scene, path: &Path) -> Result<Vec<Id>, String> {
         "stl" => import_stl(s, path),
         "3mf" => import_3mf(s, path),
         "gltf" | "glb" => import_gltf(s, path),
+        // only Gaussian splat PLYs for now; mesh PLYs are refused with a clear message
+        "ply" => {
+            let p = path.to_string_lossy();
+            Ok(vec![s.create_splat(&p, None)?])
+        }
         "ma" => crate::maya::import_ma(s, &std::fs::read_to_string(path).map_err(|e| e.to_string())?),
         "mb" => Err(crate::maya::MB_MESSAGE.into()),
         "fbx" => crate::fbx::import_fbx(s, &std::fs::read(path).map_err(|e| e.to_string())?, path.parent(), &stem(path)),

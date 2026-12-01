@@ -311,6 +311,8 @@ pub enum Shape {
     Light(LightShape),
     Camera(CamShape),
     Curve(Curve),
+    /// 3D Gaussian splats, `kind` "gaussianSplat" (see `crate::splat`)
+    Splat(Box<crate::splat::SplatShape>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1339,6 +1341,18 @@ impl Scene {
         id
     }
 
+    /// A Gaussian splat node reading `file` (a 3DGS PLY). Fails when the file can't be read.
+    pub fn create_splat(&mut self, file: &str, name: Option<&str>) -> Result<Id, String> {
+        let (sp, err) = crate::splat::SplatShape::new(file);
+        if let Some(e) = err {
+            return Err(e);
+        }
+        // named after the file, like OBJ/STL imports (make_dag keeps names unique)
+        let stem = std::path::Path::new(file).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("gaussianSplat1");
+        let name = name.unwrap_or(stem).to_string();
+        Ok(self.make_dag("gaussianSplat", &name, None, Shape::Splat(Box::new(sp)), false, None))
+    }
+
     pub fn create_light(&mut self, ty: &str) -> Id {
         let attrs = match light_defaults(ty) {
             Value::Object(m) => m,
@@ -1879,6 +1893,7 @@ impl Scene {
                 b
             }
             Shape::Group => Aabb::EMPTY,
+            Shape::Splat(sp) => sp.bbox(),
             _ => Aabb { min: DVec3::splat(-0.5), max: DVec3::splat(0.5) },
         }
     }
@@ -1900,6 +1915,12 @@ impl Scene {
 
     /// Bake transforms into mesh vertices / curve CVs and reset channels.
     pub fn freeze(&mut self, id: &str) {
+        // splats are read-only data from their file and can't be baked; keep the transform
+        if let Some(n) = self.nodes.get(id).filter(|n| matches!(n.shape, Shape::Splat(_))) {
+            let msg = format!("Freeze Transformations skipped {}: a Gaussian splat keeps its transform", n.name);
+            self.warn(msg);
+            return;
+        }
         let m = self.local_matrix(id);
         let Some(n) = self.nodes.get_mut(id) else { return };
         match &mut n.shape {
@@ -2503,6 +2524,11 @@ impl Scene {
                         _ => None,
                     },
                     Shape::Light(l) => get_compound(&l.attrs, attr),
+                    Shape::Splat(sp) => match attr {
+                        "file" => Some(json!(sp.file)),
+                        "splatCount" => Some(json!(sp.data.0.as_ref().map_or(0, |d| d.len()))),
+                        _ => get_compound(&sp.attrs, attr),
+                    },
                     Shape::Camera(c) => get_compound(serde_json::to_value(c).ok()?.as_object()?, attr),
                     Shape::Curve(c) => match attr {
                         "degree" => Some(json!(c.degree)),
@@ -2644,6 +2670,20 @@ impl Scene {
                                     return false;
                                 }
                             }
+                            Shape::Splat(sp) if attr == "file" => {
+                                let Some(f) = v.as_str() else { return false };
+                                // a new file is loaded straight away; one that can't be read is refused
+                                let Ok(d) = crate::splat::load_cached(std::path::Path::new(f)) else { return false };
+                                sp.file = f.into();
+                                sp.data = crate::splat::SplatHandle(Some(d));
+                                n.rev += 1;
+                            }
+                            Shape::Splat(sp) => {
+                                if !sp.attrs.contains_key(attr) || !set_compound(&mut sp.attrs, attr, v) {
+                                    return false;
+                                }
+                                n.rev += 1;
+                            }
                             Shape::Camera(c) => {
                                 let Ok(mut o) = serde_json::to_value(&*c) else { return false };
                                 if !set_compound(o.as_object_mut().unwrap(), attr, v) {
@@ -2691,6 +2731,7 @@ impl Scene {
             Shape::Light(l) => l.attrs.iter().filter(|(_, v)| v.is_number() || v.is_boolean()).map(|(k, _)| k.clone()).collect(),
             Shape::Camera(_) => ["focalLength", "near", "far", "orthoWidth", "coi"].iter().map(|s| s.to_string()).collect(),
             Shape::Mesh(_) => vec!["smoothLevel".into()],
+            Shape::Splat(sp) => sp.attrs.iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect(),
             Shape::Locator if n.kind == "emitter" || n.kind == "field" => n.extra.as_object().map(|e| e.iter().filter(|(_, v)| v.is_number()).map(|(k, _)| k.clone()).collect()).unwrap_or_default(),
             _ => vec![],
         }
@@ -4513,7 +4554,13 @@ impl Scene {
         let comp_mode = self.comp_mode;
         let hilite = self.hilite.clone();
         let next_rev = self.nodes.values().map(|n| n.rev).max().unwrap_or(0).wrapping_add(1);
-        let _ = self.load(d);
+        // undo/redo rebuild every node from JSON: hand the splat arrays that are loaded now to
+        // the rebuilt nodes, so a restore neither re-reads the files nor picks up a changed one
+        let splats: Vec<_> = self.nodes.values().filter_map(|n| match &n.shape {
+            Shape::Splat(sp) => sp.data.0.clone().map(|d| (sp.file.clone(), d)),
+            _ => None,
+        }).collect();
+        let _ = crate::splat::reusing(splats, || self.load(d));
         // Keep the viewport and mesh caches invalidating across repeated undo/redo restores.
         for n in self.nodes.values_mut() {
             n.rev = next_rev;
@@ -4567,6 +4614,13 @@ impl Scene {
             }
             Shape::Curve(c) => {
                 o.insert("curve".into(), serde_json::to_value(c).unwrap());
+            }
+            Shape::Splat(sp) => {
+                // only the file reference and the display attributes: the splats stay in the file
+                let mut m = Map::new();
+                m.insert("file".into(), json!(sp.file));
+                m.extend(sp.attrs.clone());
+                o.insert("splat".into(), Value::Object(m));
             }
             _ => {}
         }
@@ -4642,6 +4696,16 @@ impl Scene {
             }
             "camera" => Shape::Camera(serde_json::from_value(d["cam"].clone()).unwrap_or_default()),
             "curve" => Shape::Curve(serde_json::from_value(d["curve"].clone()).unwrap_or_default()),
+            "gaussianSplat" => {
+                let mut attrs = d["splat"].as_object().cloned().unwrap_or_default();
+                let file = attrs.remove("file").and_then(|f| f.as_str().map(String::from)).unwrap_or_default();
+                let (mut sp, err) = crate::splat::SplatShape::new(&file);
+                sp.attrs.extend(attrs);
+                if let Some(e) = err {
+                    self.warn(format!("Gaussian splat {name}: {e}"));
+                }
+                Shape::Splat(Box::new(sp))
+            }
             "locator" => Shape::Locator,
             "group" | "container" => Shape::Group,
             _ => Shape::Locator, // rig nodes from the JS app (joints, handles, ...) show as locators
